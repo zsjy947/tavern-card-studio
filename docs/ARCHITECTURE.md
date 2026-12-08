@@ -209,11 +209,11 @@ dataHash 为 64bit FNV-1a（非加密哈希）：命中后再以 `stableStringif
 | `http_get_bytes` | http.rs | 二进制直连下载（绕 webview CORS；Content-Length 预检 + `bytes_stream` 增量累计，超 300MB 即中止；共享连接池 + 请求级 300s 超时） |
 | `font_dir` / `font_write` / `font_read` / `font_exists` / `font_delete` | fonts.rs | 字体文件落盘管理（base64 IPC + 文件名白名单；`font_exists` 先 `ensure_font_dir` 校验 dir 再 try_exists+元数据轻量校验；`font_write` 解码后 40MB 上限） |
 | `llm_post_stream` / `llm_cancel_stream` | llm.rs | LLM 流式代理（Channel 事件回传，**~16ms 攒批合并 Chunk 帧**，会话注册表 + 建连期可取消 + 32MB body 上限 + https/回环 URL 校验） |
-| `export_dir` / `pick_export_dir` / `set_export_dir` / `write_export` / `open_dir` | export.rs | 全局导出目录（默认目录计算/文件夹选择并记录/目录注册白名单/落盘/打开） |
+| `export_dir` / `pick_export_dir` / `set_export_dir` / `write_export` / `open_dir` | export.rs | 全局导出目录（默认目录计算/文件夹选择并记录+授权持久化/目录注册白名单/落盘/打开） |
 
 `commands/net.rs`：`OnceLock<reqwest::Client>` 全局共享连接池（connect_timeout 15s）——http.rs/llm.rs 共用，同渠道连续对话不再逐请求重建 Client 重复 TLS 握手；请求级超时挂 `.timeout()` 互不冲突。**重定向逐跳校验**：默认策略会跟随 https→http 降级到任意公网地址，使首跳 URL 校验被 302 绕过（SSRF）——自定义 `redirect::Policy` 要求每一跳目标为 https 或回环 http（`is_allowed_target`），语义与各命令首跳校验一致。
 
-`commands/export.rs` 目录白名单：`set_export_dir` 仅接受 Rust 侧计算的默认导出目录或 `pick_export_dir` 记录的用户选择（进程内 `LAST_PICKED_DIR`），任意绝对路径拒绝——否则渲染进程（含 XSS 场景）可注册启动文件夹后经 `write_export` 持久化写入。
+`commands/export.rs` 目录白名单：`set_export_dir` 仅接受 Rust 侧计算的默认导出目录、`pick_export_dir` 记录的用户选择（进程内 `LAST_PICKED_DIR`），或**授权记录**内的目录——`pick_export_dir` 选中目录时把该路径原子写入 app 数据目录下 `export_dir.approved`（每行一个目录，**只有 Rust 侧对话框结果才会写入**），授权目录跨会话生效（设置的自定义导出目录重启后仍可用）；其余任意绝对路径一律拒绝——否则渲染进程（含 XSS 场景）可注册启动文件夹后经 `write_export` 持久化写入。授权记录读写失败时降级为进程内白名单（功能可用性优先，安全面不扩大）。
 
 `tauri.conf.json` 窗口 `dragDropEnabled: false`：关掉 Tauri 原生拖放拦截以放行 HTML5 拖放事件（卡库拖放导入依赖此开关；副作用由 main.ts 全局 drop 兜底消化）。CSP：`script-src 'self' + 内联引导脚本的精确 SHA-256 hash`（不再 `'unsafe-inline'`）；`style-src` 保留 `'unsafe-inline'`——naive-ui cssr 在运行时动态注入 `<style>`，Tauri 的 nonce 替换会拦掉它们（这正是 `dangerousDisableAssetCspModification: true` 的成因），故 CSP 按原文使用、内联脚本以 hash 放行。改动 index.html 内联脚本后需重算 hash。
 

@@ -12,7 +12,7 @@ import { runStaticChecks } from '@/core/diag/staticChecks';
 import { downloadText, downloadBlob, timestampName } from '@/services/backupService';
 import { pickJsonFiles, pickPngFiles, sanitizeFilename } from '@/utils/file';
 import { listRecentConversions, listBatchRuns, recordConversion, recordBatchRun, reDownloadConversion, getProduct } from '@/services/converterService';
-import { bytesHash, formatBytes, type RecentConversion, type BatchRun } from '@/core/converter/recent';
+import { bytesHash, finishBatchRun, resumeBatchRun, formatBytes, type RecentConversion, type BatchRun } from '@/core/converter/recent';
 import { genId } from '@/db';
 import JSZip from 'jszip';
 
@@ -60,10 +60,15 @@ async function reDownload(entry: RecentConversion) {
 
 /* ---------------- 批量断点续跑（§三.4） ---------------- */
 
-/** 批量开始：登记 BatchRun（单文件转换不建批）；返回 run 供批末补 finishedAt */
-async function beginBatch(direction: 'png2json' | 'json2png', total: number): Promise<BatchRun | null> {
-  if (total <= 1) return null;
-  const run: BatchRun = { id: genId('batch'), direction, total, startedAt: new Date().toISOString() };
+/** 批量开始：登记 BatchRun（单文件转换不建批）；返回 run 供批末补 finishedAt。
+ * 续跑时复用旧 run 的 id——已成功记录按 batchId 天然并入同批，中断再次续跑不丢跳过集 */
+async function beginBatch(direction: 'png2json' | 'json2png', total: number, prev: BatchRun | null): Promise<BatchRun | null> {
+  if (total <= 1) {
+    // 单文件不建批；消费了同方向续跑状态时旧 run 已无批可续，先收尾避免「未完成」提示反复出现
+    if (prev) await recordBatchRun(finishBatchRun(prev, null)).catch(() => undefined);
+    return null;
+  }
+  const run: BatchRun = prev ? resumeBatchRun(prev, total) : { id: genId('batch'), direction, total, startedAt: new Date().toISOString() };
   await recordBatchRun(run).catch(() => undefined);
   return run;
 }
@@ -71,26 +76,33 @@ async function beginBatch(direction: 'png2json' | 'json2png', total: number): Pr
 /** 批量收尾：补 finishedAt（无论成败——失败文件已按 status:failed 留痕） */
 async function finishBatch(run: BatchRun | null, zipPath: string | null) {
   if (!run) return;
-  await recordBatchRun({ ...run, finishedAt: new Date().toISOString(), zipPath }).catch(() => undefined);
+  await recordBatchRun(finishBatchRun(run, zipPath)).catch(() => undefined);
 }
 
-/** 同方向重跑时按 文件名:源指纹 跳过该批已成功文件（一次性消费） */
-function takeResumeDone(direction: 'png2json' | 'json2png'): Map<string, RecentConversion> | null {
-  const done = resume.value?.run.direction === direction ? resume.value.done : null;
+/** 同方向重跑时取走续跑状态（一次性消费）：done 供按 文件名:源指纹 跳过，run 交 beginBatch 复用其 id */
+function takeResumeState(direction: 'png2json' | 'json2png'): { run: BatchRun | null; done: Map<string, RecentConversion> | null } {
+  const hit = resume.value?.run.direction === direction ? resume.value : null;
   resume.value = null;
-  return done;
+  return { run: hit?.run ?? null, done: hit?.done ?? null };
 }
 
-/** 已完成文件的续跑处理：产物还在缓存则回填 zip，否则只报告跳过 */
-async function skipDone(prev: RecentConversion, zip: JSZip, doneSet: Set<string>): Promise<void> {
+/** 已完成文件的续跑处理：产物还在缓存则回填 zip；单文件命中时直接落盘（否则命中文件无任何产物）。
+ * 返回单文件落盘路径（批量回填 zip 时为 null）。 */
+async function skipDone(prev: RecentConversion, zip: JSZip, doneSet: Set<string>, single: boolean): Promise<string | null> {
   doneSet.add(prev.fileName);
   const product = getProduct(prev.id);
+  if (product && single) {
+    const path = await downloadBlob(new Blob([product.bytes as BlobPart], { type: product.mime }), prev.outputName);
+    report.value.push({ name: prev.fileName, ok: true, detail: path ? `已完成（跳过重复转换，已保存到 ${path}）` : '已完成（跳过重复转换，已重新下载）' });
+    return path;
+  }
   if (product) zip.file(prev.outputName, product.bytes);
   report.value.push({
     name: prev.fileName,
     ok: true,
     detail: product ? '已完成（跳过重复转换，产物已回填 zip）' : '已完成（跳过重复转换；产物未保留，未入本次 zip）',
   });
+  return null;
 }
 
 async function chooseBasePng() {
@@ -115,12 +127,13 @@ async function runPng2Json(files: File[]) {
   busy.value = true;
   report.value = [];
   const zip = new JSZip();
-  const done = takeResumeDone('png2json');
+  const resumeState = takeResumeState('png2json');
+  const done = resumeState.done;
   const doneNames = new Set<string>();
   let okCount = 0;
   let converted = 0;
   let savedPath: string | null = null;
-  const run = await beginBatch('png2json', files.length);
+  const run = await beginBatch('png2json', files.length, resumeState.run);
   try {
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
@@ -131,7 +144,8 @@ async function runPng2Json(files: File[]) {
         hash = bytesHash(bytes);
         const prev = done?.get(`${f.name}:${hash}`);
         if (prev) {
-          await skipDone(prev, zip, doneNames);
+          const singlePath = await skipDone(prev, zip, doneNames, files.length === 1);
+          if (singlePath) savedPath = singlePath;
           okCount++;
           continue;
         }
@@ -189,10 +203,14 @@ async function runPng2Json(files: File[]) {
     if (files.length > 1 && okCount) {
       savedPath = await downloadBlob(await zip.generateAsync({ type: 'blob' }), timestampName('png2json', 'zip'));
     }
-    await finishBatch(run, savedPath);
     recent.value = await listRecentConversions().catch(() => recent.value);
     message.success(`转换完成 ${converted + doneNames.size}/${files.length}${doneNames.size ? `（续跑跳过已完成 ${doneNames.size}）` : ''}${savedPath ? `，已保存到 ${savedPath}` : ''}`);
+  } catch (e) {
+    // 批量级失败（如 zip 落盘被拒）：显式提示，不再只进控制台
+    message.error(`转换失败：${(e as Error).message}`);
   } finally {
+    // 无论成败都收尾（含 zip 落盘失败），run 不再遗留「未完成」导致提示反复出现
+    await finishBatch(run, savedPath);
     busy.value = false;
     progress.value = null;
   }
@@ -210,12 +228,13 @@ async function runJson2Png(files: File[]) {
   report.value = [];
   const basePng = basePngBytes.value;
   const zip = new JSZip();
-  const done = takeResumeDone('json2png');
+  const resumeState = takeResumeState('json2png');
+  const done = resumeState.done;
   const doneNames = new Set<string>();
   let okCount = 0;
   let converted = 0;
   let savedPath: string | null = null;
-  const run = await beginBatch('json2png', files.length);
+  const run = await beginBatch('json2png', files.length, resumeState.run);
   try {
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
@@ -226,7 +245,8 @@ async function runJson2Png(files: File[]) {
         hash = bytesHash(new Uint8Array(buf));
         const prev = done?.get(`${f.name}:${hash}`);
         if (prev) {
-          await skipDone(prev, zip, doneNames);
+          const singlePath = await skipDone(prev, zip, doneNames, files.length === 1);
+          if (singlePath) savedPath = singlePath;
           okCount++;
           continue;
         }
@@ -274,10 +294,14 @@ async function runJson2Png(files: File[]) {
     if (files.length > 1 && okCount) {
       savedPath = await downloadBlob(await zip.generateAsync({ type: 'blob' }), timestampName('json2png', 'zip'));
     }
-    await finishBatch(run, savedPath);
     recent.value = await listRecentConversions().catch(() => recent.value);
     message.success(`转换完成 ${converted + doneNames.size}/${files.length}${doneNames.size ? `（续跑跳过已完成 ${doneNames.size}）` : ''}${savedPath ? `，已保存到 ${savedPath}` : ''}`);
+  } catch (e) {
+    // 批量级失败（如 zip 落盘被拒）：显式提示，不再只进控制台
+    message.error(`转换失败：${(e as Error).message}`);
   } finally {
+    // 无论成败都收尾（含 zip 落盘失败），run 不再遗留「未完成」导致提示反复出现
+    await finishBatch(run, savedPath);
     busy.value = false;
     progress.value = null;
   }

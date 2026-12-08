@@ -337,13 +337,34 @@ function mkField(v: StatusbarVarPath) {
   };
 }
 
-/** 扫描 HTML/JS 中 stat_data. 路径字面量（三方路径校验用） */
-export function scanStatDataPaths(html: string): string[] {
+/**
+ * 扫描 HTML/JS 中 stat_data. 路径字面量（三方路径校验用）。
+ * 截断到真正的变量路径：紧跟 `(` 的方法调用丢弃尾段方法名（stat_data.主角.金币.toFixed( → 主角.金币）；
+ * 传入已知路径集合时，已知前缀后的单段 ASCII 标识符（如 .length 属性访问）按最长已知前缀截断——
+ * 中文深层路径是真实变量漂移，不截断。
+ */
+export function scanStatDataPaths(html: string, knownPaths?: string[]): string[] {
   const set = new Set<string>();
   if (!html) return [];
   const re = /stat_data\.([\w一-龥][\w一-龥.]*)/g;
+  const known = [...(knownPaths ?? [])].sort((a, b) => b.length - a.length); // 最长已知前缀优先
   let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) set.add(m[1]!);
+  while ((m = re.exec(html))) {
+    let path = m[1]!;
+    if (html[m.index + m[0].length] === '(') {
+      // 方法调用：尾段是方法名（toFixed/push…）；整段被当函数调用（无点）则不产出路径
+      const dot = path.lastIndexOf('.');
+      path = dot > 0 ? path.slice(0, dot) : '';
+    } else {
+      const hit = known.find((k) => path.startsWith(`${k}.`));
+      if (hit) {
+        const rest = path.slice(hit.length + 1);
+        // 已知前缀后的单段 ASCII 标识符 = 属性/方法访问（length/map…），非用户变量路径
+        if (rest && !rest.includes('.') && /^[\w$]+$/.test(rest)) path = hit;
+      }
+    }
+    if (path) set.add(path);
+  }
   return [...set];
 }
 
@@ -363,7 +384,7 @@ export function varGroupsToPaths(groups: { name: string; fields: { name: string 
 /** 三方路径校验：双向漂移清单 */
 export function checkPathDrift(groups: { name: string; fields: { name: string }[] }[], html: string): { onlyInGroups: string[]; onlyInHtml: string[] } {
   const g = new Set(varGroupsToPaths(groups));
-  const h = new Set(scanStatDataPaths(html));
+  const h = new Set(scanStatDataPaths(html, [...g]));
   return {
     onlyInGroups: [...g].filter((p) => !h.has(p)),
     onlyInHtml: [...h].filter((p) => !g.has(p)),

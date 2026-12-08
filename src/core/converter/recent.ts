@@ -45,6 +45,25 @@ export interface BatchRun {
   zipPath?: string | null;
 }
 
+/** 批量 run 记录上限（只留最近几次，够断点续跑定位即可） */
+export const BATCH_RUN_CAP = 5;
+
+/** 登记批量 run（upsert：同 id 覆盖并置顶，上限淘汰最老） */
+export function upsertBatchRun(runs: BatchRun[], run: BatchRun, cap = BATCH_RUN_CAP): BatchRun[] {
+  return [run, ...runs.filter((r) => r.id !== run.id)].slice(0, cap);
+}
+
+/** 断点续跑开新批：复用旧 run 的 id/startedAt/direction，仅更新 total——
+ * 已成功记录按 batchId 天然并入同批，中断再次续跑不丢跳过集 */
+export function resumeBatchRun(prev: BatchRun, total: number): BatchRun {
+  return { ...prev, total };
+}
+
+/** 批量收尾：补 finishedAt（无论成败——失败文件已按 status:failed 留痕） */
+export function finishBatchRun(run: BatchRun, zipPath: string | null, finishedAt = new Date().toISOString()): BatchRun {
+  return { ...run, finishedAt, zipPath };
+}
+
 /** 源文件指纹（FNV-1a 32bit，非安全场景足够）：断点续跑防同名不同文件误跳 */
 export function bytesHash(bytes: Uint8Array): string {
   let h = 0x811c9dc5;

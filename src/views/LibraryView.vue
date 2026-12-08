@@ -337,39 +337,44 @@ async function exportSelected(kind: 'json' | 'png') {
     message.warning('先选择卡片（卡片操作菜单 → 选择）');
     return;
   }
-  if (cards.length === 1 && kind === 'json') {
-    const path = await backupService.downloadText(cardService.cardToJsonText(cards[0]!.card), `${await exportFileName(cards[0]!)}.json`);
-    message.success(path ? `已导出：${path}` : '已导出 JSON');
-    return;
-  }
-  if (kind === 'png' && cards.length === 1) {
-    const c = cards[0]!;
-    const basePng = dataUrlToBytes(c.cover);
-    const bytes = await cardService.cardToPngBytes(c.card, basePng);
-    const path = await backupService.downloadBlob(new Blob([bytes as BlobPart], { type: 'image/png' }), `${await exportFileName(c)}.png`);
-    message.success(path ? `已导出：${path}` : '已导出 PNG');
-    return;
-  }
-  if (kind === 'png') {
-    const noCover = cards.filter((c) => !dataUrlToBytes(c.cover)).map((c) => c.name);
-    if (noCover.length) {
-      message.warning(`这些卡没有封面，导出将使用占位底图：${noCover.slice(0, 5).join('、')}${noCover.length > 5 ? ' 等' : ''}（卡片操作菜单 → 设置封面）`);
+  try {
+    if (cards.length === 1 && kind === 'json') {
+      const path = await backupService.downloadText(cardService.cardToJsonText(cards[0]!.card), `${await exportFileName(cards[0]!)}.json`);
+      message.success(path ? `已导出：${path}` : '已导出 JSON');
+      return;
     }
-  }
-  const zip = new JSZip();
-  for (const c of cards) {
-    if (kind === 'json') {
-      zip.file(`${await exportFileName(c)}.json`, cardService.cardToJsonText(c.card));
-    } else {
-      // 有封面则用封面作底图（还原原导入图/自设封面），无封面用占位图
+    if (kind === 'png' && cards.length === 1) {
+      const c = cards[0]!;
       const basePng = dataUrlToBytes(c.cover);
       const bytes = await cardService.cardToPngBytes(c.card, basePng);
-      zip.file(`${await exportFileName(c)}.png`, bytes);
+      const path = await backupService.downloadBlob(new Blob([bytes as BlobPart], { type: 'image/png' }), `${await exportFileName(c)}.png`);
+      message.success(path ? `已导出：${path}` : '已导出 PNG');
+      return;
     }
+    if (kind === 'png') {
+      const noCover = cards.filter((c) => !dataUrlToBytes(c.cover)).map((c) => c.name);
+      if (noCover.length) {
+        message.warning(`这些卡没有封面，导出将使用占位底图：${noCover.slice(0, 5).join('、')}${noCover.length > 5 ? ' 等' : ''}（卡片操作菜单 → 设置封面）`);
+      }
+    }
+    const zip = new JSZip();
+    for (const c of cards) {
+      if (kind === 'json') {
+        zip.file(`${await exportFileName(c)}.json`, cardService.cardToJsonText(c.card));
+      } else {
+        // 有封面则用封面作底图（还原原导入图/自设封面），无封面用占位图
+        const basePng = dataUrlToBytes(c.cover);
+        const bytes = await cardService.cardToPngBytes(c.card, basePng);
+        zip.file(`${await exportFileName(c)}.png`, bytes);
+      }
+    }
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const path = await backupService.downloadBlob(blob, backupService.timestampName('cards', 'zip'));
+    message.success(`已导出 ${cards.length} 张卡（zip）${path ? `，保存到 ${path}` : ''}`);
+  } catch (e) {
+    // 落盘失败（如导出目录不可用）必须可见，不能静默吞掉
+    message.error(`导出失败：${(e as Error).message}`);
   }
-  const blob = await zip.generateAsync({ type: 'blob' });
-  const path = await backupService.downloadBlob(blob, backupService.timestampName('cards', 'zip'));
-  message.success(`已导出 ${cards.length} 张卡（zip）${path ? `，保存到 ${path}` : ''}`);
 }
 
 async function trash(id: string) {

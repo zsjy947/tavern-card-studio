@@ -72,6 +72,16 @@ export function detectExistingMvu(card: AnyCard): boolean {
   );
 }
 
+/**
+ * 卡内已有 MVU 套装且带变量组记录（tcsMvuVarGroups）——可安全「同步合并」。
+ * 第三方 MVU 卡（关键词命中但无记录）不可合并：mergeMvuVarGroups 的起点为空会把
+ * AI 清单全计为新增，applyMvuToCard 先删后建会丢掉原套装，只挂状态栏渲染正则。
+ */
+export function canMergeMvuGroups(card: AnyCard): boolean {
+  const ext = ((card.data as Record<string, unknown>).extensions ?? {}) as Record<string, unknown>;
+  return Array.isArray(ext.tcsMvuVarGroups);
+}
+
 /** 从卡内剥离全部 MVU 内容（条目/脚本/正则/开场白占位符/变量组数据），返回新卡不改原卡 */
 export function removeExistingMvu(card: AnyCard): AnyCard {
   const next = JSON.parse(JSON.stringify(card)) as AnyCard;

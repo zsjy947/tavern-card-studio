@@ -130,6 +130,7 @@ async function doImport(wipe: boolean) {
         console.info(path ? `导入前快照已保存：${path}` : '导入前快照已保存（浏览器下载）');
       } catch (e) {
         console.warn('导入前快照失败（不阻塞导入）：', e);
+        message.warning(`导入前快照失败（不阻塞导入；若本次导入出错，旧数据将无法回退）：${(e as Error).message}`);
       }
     }
     const r = await importBackup(new Uint8Array(await files[0]!.arrayBuffer()), { wipe });

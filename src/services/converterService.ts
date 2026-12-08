@@ -4,13 +4,10 @@
 import { getStore, genId } from '@/db';
 import { getSetting, setSetting, SETTING_KEYS } from './appSettings';
 import { saveExportFile } from './exportService';
-import { pushRecent, shouldKeepProduct, type RecentConversion, type BatchRun, type ConvertDirection } from '@/core/converter/recent';
+import { pushRecent, shouldKeepProduct, upsertBatchRun, type RecentConversion, type BatchRun, type ConvertDirection } from '@/core/converter/recent';
 
 /** 进程内产物缓存（会话级，重启即失；超限不缓存） */
 const products = new Map<string, { bytes: Uint8Array; mime: string }>();
-
-/** 批量 run 记录上限（只留最近几次，够断点续跑定位即可） */
-const BATCH_RUN_CAP = 5;
 
 export async function listRecentConversions(): Promise<RecentConversion[]> {
   return getSetting<RecentConversion[]>(SETTING_KEYS.recentConversions, []);
@@ -74,7 +71,7 @@ export async function recordBatchRun(run: BatchRun): Promise<void> {
   const store = await getStore();
   await store.put('settings', SETTING_KEYS.recentBatchRuns, {
     id: SETTING_KEYS.recentBatchRuns,
-    value: [run, ...(await listBatchRuns()).filter((r) => r.id !== run.id)].slice(0, BATCH_RUN_CAP),
+    value: upsertBatchRun(await listBatchRuns(), run),
   });
 }
 

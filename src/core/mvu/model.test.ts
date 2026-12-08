@@ -15,7 +15,7 @@ import {
   safeKey,
   splitDriftPath,
 } from './model';
-import { MVU_DEFAULT_CONFIG, applyMvuToCard, buildMvuSuite, detectExistingMvu, detectMvuConfig, removeExistingMvu } from './suite';
+import { MVU_DEFAULT_CONFIG, applyMvuToCard, buildMvuSuite, canMergeMvuGroups, detectExistingMvu, detectMvuConfig, removeExistingMvu } from './suite';
 
 function rpgGroups(): MvuVarGroup[] {
   return JSON.parse(JSON.stringify(MVU_PRESETS.rpg!.groups)) as MvuVarGroup[];
@@ -210,6 +210,28 @@ describe('审查修复回归', () => {
     const code = buildZodCode(groups);
     expect(code).toContain("别信他\\'s 说\\'的话");
     expect(code).toContain('凡 人');
+  });
+
+  it('一键补充漂移路径撞既有叶子时 lint 问题增长（MvuTab 阻断依据）', () => {
+    const existing = [newMvuGroup('世界', [newMvuField({ name: '时间', type: 'string' })])];
+    const before = mvuCheckIssues(existing, buildZodCode(existing)).length;
+    const { groups } = mergeMvuVarGroups(existing, [newMvuGroup('世界', [newMvuField({ name: '时间.年份', type: 'string' })])]);
+    const after = mvuCheckIssues(groups, buildZodCode(groups)).length;
+    expect(after).toBeGreaterThan(before);
+  });
+
+  it('无 tcsMvuVarGroups 的第三方 MVU 套装不可同步合并（防整体重建丢原套装）', () => {
+    const third: AnyCard = blankCard('三方MVU卡');
+    const data = third.data as Record<string, unknown>;
+    const ext = (data.extensions ?? {}) as Record<string, unknown>;
+    ext.TavernHelper_scripts = [{ id: 'ths_x', name: '变量列表（第三方维护）' } as never]; // 关键词命中但无变量组记录
+    data.extensions = ext;
+    expect(detectExistingMvu(third)).toBe(true);
+    expect(canMergeMvuGroups(third)).toBe(false);
+    // 正常注入后变量组记录落卡，合并判定转为允许
+    const groups = [newMvuGroup('主角', [newMvuField({ name: '等级' })])];
+    const injected = applyMvuToCard(third, groups, buildZodCode(groups));
+    expect(canMergeMvuGroups(injected)).toBe(true);
   });
 });
 

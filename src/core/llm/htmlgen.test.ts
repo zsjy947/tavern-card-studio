@@ -125,4 +125,18 @@ describe('htmlgen 三方路径校验', () => {
     expect(drift.onlyInGroups).toContain('主角.货币.石质天元');
     expect(drift.onlyInGroups).not.toContain('主角.名称');
   });
+
+  it('方法链截断到真正变量路径：stat_data.主角.金币.toFixed(0) → 主角.金币', () => {
+    const html = `<script>$('#m').text(Number(_.get(all_variables, 'stat_data.主角.金币.toFixed(0)', 0)).toLocaleString());</script>`;
+    expect(scanStatDataPaths(html)).toEqual(['主角.金币']);
+    // 传入已知路径集合：已知前缀后的单段 ASCII 标识符（属性/方法访问）截断到最长已知前缀
+    expect(scanStatDataPaths(`<div>{{stat_data.主角.名称.length}}</div>`, ['主角.名称'])).toEqual(['主角.名称']);
+    // 中文深层路径是真实漂移，不因已知前缀截断
+    expect(scanStatDataPaths(`stat_data.世界.时间.年份`, ['世界.时间'])).toEqual(['世界.时间.年份']);
+    // 整段被当函数调用（紧跟 `(` 且无点）不产出路径
+    expect(scanStatDataPaths(`stat_data.金币(`)).toEqual([]);
+    // 漂移校验不再把方法链计入 onlyInHtml
+    const drift = checkPathDrift([{ name: '主角', fields: [{ name: '金币' }] }], `<script>x = stat_data.主角.金币.toFixed(0);</script>`);
+    expect(drift.onlyInHtml).toEqual([]);
+  });
 });

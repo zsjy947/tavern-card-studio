@@ -23,7 +23,7 @@ import CodeEditor from '@/components/CodeEditor.vue';
 import { useWorkspace } from '@/stores/workspace';
 import { buildCardContext } from '@/core/llm/context';
 import { STATUSBAR_SYSTEM_PROMPT, buildContinuePrompt, buildHtmlPrompt, buildTextPrompt, buildVarListPrompt, cleanHtmlComments, extractHtml, findMissingTabs, isHtmlComplete, mergeContinuation, varListToMvuGroups, type SbLayout, type SbStyle, type StatusbarVarPath } from '@/core/llm/htmlgen';
-import { detectExistingMvu, applyMvuToCard, detectMvuConfig, MVU_DEFAULT_CONFIG } from '@/core/mvu/suite';
+import { detectExistingMvu, canMergeMvuGroups, applyMvuToCard, detectMvuConfig, MVU_DEFAULT_CONFIG } from '@/core/mvu/suite';
 import { buildZodCode, mergeMvuVarGroups } from '@/core/mvu/model';
 import type { AnyCard } from '@/core/card';
 
@@ -320,13 +320,16 @@ async function applyAi() {
       const groups = varListToMvuGroups(aiVarList.value);
       next = applyMvuToCard(next, groups as never, buildZodCode(groups as never), { ...MVU_DEFAULT_CONFIG });
       message.info('已从变量清单反向创建 MVU 套装');
-    } else if (aiVarList.value.length) {
+    } else if (canMergeMvuGroups(next) && aiVarList.value.length) {
       const existingGroups = (((next.data as Record<string, unknown>).extensions as Record<string, unknown> | undefined)?.tcsMvuVarGroups ?? []) as Parameters<typeof mergeMvuVarGroups>[0];
       const { groups, addedPaths } = mergeMvuVarGroups(existingGroups, varListToMvuGroups(aiVarList.value) as never);
       if (addedPaths.length) {
         next = applyMvuToCard(next, groups as never, buildZodCode(groups as never), detectMvuConfig(next));
         message.info(`已同步合并 ${addedPaths.length} 个新变量路径进变量组：${addedPaths.slice(0, 5).join('、')}${addedPaths.length > 5 ? ' 等' : ''}`);
       }
+    } else if (aiVarList.value.length) {
+      // 已有套装但无变量组记录（第三方 MVU 卡）：同步合并会以空清单为起点整体重建、丢掉原套装，只挂渲染正则
+      message.warning('卡内已有 MVU 套装但无变量组记录，已仅挂状态栏渲染正则；请先到「变量」页签导入/确认变量组后再同步合并');
     }
     next = applyAiStatusbarArtifacts(next, buildMvuStatusbarArtifacts(finalHtml));
   } else {

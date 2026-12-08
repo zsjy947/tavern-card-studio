@@ -11,25 +11,91 @@ use tauri_plugin_dialog::DialogExt;
 static REGISTERED_EXPORT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// 进程内记录的用户最近一次 pick_export_dir 结果：
-/// set_export_dir 只接受 Rust 侧计算出的 export_dir 或这里记录的值——
+/// set_export_dir 只接受 Rust 侧计算出的 export_dir、这里记录的值，
+/// 或授权记录（app 数据目录 export_dir.approved）内的目录——
 /// 否则渲染进程（含 XSS 场景）可注册任意目录（如启动文件夹）再写文件持久化。
 static LAST_PICKED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// 注册导出目录：仅接受 Rust 侧计算的默认导出目录，或用户经系统对话框
-/// 选择的目录（pick_export_dir 记录）。任意绝对路径一律拒绝。
+/// 授权记录文件：每行一个用户经系统对话框选过的导出目录（pick_export_dir
+/// 选中时原子写入）。跨会话白名单的依据——只有 Rust 侧对话框结果才会写入，
+/// 渲染进程无法伪造，54fdca7 的安全意图（不能注册任意路径）保持不变。
+const APPROVED_FILE_NAME: &str = "export_dir.approved";
+
+/// 授权记录路径（app 数据目录）。
+fn approved_record_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join(APPROVED_FILE_NAME))
+}
+
+/// 目录路径规范化（仅用于比较）：折叠冗余分隔符；Windows 语义下大小写不敏感。
+fn normalize_dir(p: &Path) -> String {
+    let s = p.components().collect::<PathBuf>().to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// 读取授权记录（文件缺失/不可读 = 空清单；每行一个目录）。
+fn read_approved_dirs(record: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(record)
+        .map(|s| s.lines().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+/// 追加授权目录（已授权过则跳过，保持既有顺序）：tmp 写入 + rename 原子换入。
+fn record_approved_dir(record: &Path, dir: &Path) -> std::io::Result<()> {
+    let norm = normalize_dir(dir);
+    let mut lines: Vec<String> = std::fs::read_to_string(record)
+        .unwrap_or_default()
+        .lines()
+        .map(Into::into)
+        .collect();
+    if lines.iter().any(|l| normalize_dir(Path::new(l)) == norm) {
+        return Ok(());
+    }
+    lines.push(dir.to_string_lossy().into_owned());
+    if let Some(parent) = record.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = record.with_extension("tmp");
+    std::fs::write(&tmp, format!("{}\n", lines.join("\n")))?;
+    std::fs::rename(&tmp, record)
+}
+
+/// 白名单判定：默认目录 ∪ 授权记录 ∪ 进程内 LAST_PICKED_DIR（规范化比较）。
+fn dir_allowed(p: &Path, default_dir: &Path, approved: &[PathBuf], last_picked: Option<&Path>) -> bool {
+    let target = normalize_dir(p);
+    if target == normalize_dir(default_dir) {
+        return true;
+    }
+    if approved.iter().any(|d| normalize_dir(d) == target) {
+        return true;
+    }
+    last_picked.map(|d| normalize_dir(d) == target).unwrap_or(false)
+}
+
+/// 注册导出目录：仅接受 Rust 侧计算的默认导出目录、用户经系统对话框选择的
+/// 目录（进程内记录），或授权记录内的目录（此前对话框选择的持久化）。
+/// 任意绝对路径一律拒绝。
 #[tauri::command]
 pub async fn set_export_dir(app: tauri::AppHandle, dir: String) -> Result<(), String> {
     let p = PathBuf::from(&dir);
     let default_dir = ensure_export_dir(&app)?;
-    let picked_ok = LAST_PICKED_DIR
+    let last_picked = LAST_PICKED_DIR
         .lock()
         .map_err(|e| format!("导出目录状态锁异常：{e}"))?
-        .as_ref()
-        .map(|picked| *picked == p)
-        .unwrap_or(false);
-    if p != default_dir && !picked_ok {
+        .clone();
+    let approved = approved_record_path(&app)
+        .map(|record| read_approved_dirs(&record))
+        .unwrap_or_default();
+    if !dir_allowed(&p, &default_dir, &approved, last_picked.as_deref()) {
         return Err(format!(
-            "导出目录不被允许：{dir}（仅默认目录或对话框选择的目录）"
+            "导出目录不被允许：{dir}（仅默认目录、对话框选择或此前授权过的目录）"
         ));
     }
     let meta = std::fs::metadata(&p).map_err(|e| format!("导出目录不可访问：{e}"))?;
@@ -98,6 +164,10 @@ pub async fn pick_export_dir(
                 .map(|p| {
                     if let Ok(mut guard) = LAST_PICKED_DIR.lock() {
                         *guard = Some(p.clone());
+                    }
+                    // 授权入册（跨会话）：只有用户经系统对话框选过的目录才写入记录
+                    if let Ok(record) = approved_record_path(&handle) {
+                        let _ = record_approved_dir(&record, &p);
                     }
                     Some(p.to_string_lossy().into_owned())
                 })
@@ -177,7 +247,8 @@ pub async fn open_dir(dir: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_export_file_name;
+    use super::{dir_allowed, normalize_dir, read_approved_dirs, record_approved_dir, safe_export_file_name};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn accepts_common_and_unicode_names() {
@@ -202,5 +273,48 @@ mod tests {
         assert!(safe_export_file_name("lpt9.zip").is_err());
         // COM + 非数字不是保留名
         assert!(safe_export_file_name("company.txt").is_ok());
+    }
+
+    #[test]
+    fn dir_allowed_covers_default_record_and_last_picked() {
+        let default_dir = PathBuf::from(if cfg!(windows) { r"C:\app\data\exports" } else { "/tmp/app/exports" });
+        let approved = vec![PathBuf::from(if cfg!(windows) { r"D:\Export\卡片" } else { "/tmp/Export/卡片" })];
+        // 默认目录恒允许（记录为空、无进程内选择）
+        assert!(dir_allowed(&default_dir, &default_dir, &[], None));
+        // 授权记录命中：尾分隔符折叠（Windows 下另含大小写不敏感）
+        let with_sep = PathBuf::from(if cfg!(windows) { r"d:\export\卡片\" } else { "/tmp/Export/卡片/" });
+        assert!(dir_allowed(&with_sep, &default_dir, &approved, None));
+        // 进程内对话框选择命中（同样走规范化比较）
+        assert!(dir_allowed(Path::new("/tmp/now"), &default_dir, &[], Some(Path::new("/tmp/now/"))));
+        // 未命中即拒绝：任意绝对路径（如启动文件夹）仍不可注册（保持 54fdca7 安全意图）
+        let startup = if cfg!(windows) {
+            r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+        } else {
+            "/home/x/.config/autostart"
+        };
+        assert!(!dir_allowed(Path::new(startup), &default_dir, &approved, None));
+    }
+
+    #[test]
+    fn approved_record_roundtrip_dedupe_and_missing_file() {
+        let base = std::env::temp_dir().join(format!("tcs_export_rs_{}", std::process::id()));
+        let record = base.join("export_dir.approved");
+        let _ = std::fs::remove_dir_all(&base);
+        // 文件缺失 = 空清单
+        assert!(read_approved_dirs(&record).is_empty());
+        let a = base.join("a_dir");
+        let b = base.join("b_dir");
+        record_approved_dir(&record, &a).unwrap();
+        record_approved_dir(&record, &b).unwrap();
+        assert_eq!(read_approved_dirs(&record), vec![a.clone(), b.clone()]);
+        // 重复写入按规范化去重，不产生重复行
+        record_approved_dir(&record, &a).unwrap();
+        assert_eq!(read_approved_dirs(&record), vec![a, b]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_dir_folds_trailing_separator() {
+        assert_eq!(normalize_dir(Path::new("/tmp/exp/")), normalize_dir(Path::new("/tmp/exp")));
     }
 }

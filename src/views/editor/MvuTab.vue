@@ -115,7 +115,8 @@ const drift = computed(() => {
 
 const existing = computed(() => detectExistingMvu(props.card));
 
-/** 漂移一键补充定义：状态栏读取了未定义的路径 → 按路径补进变量组（默认 string），随后重新注入 */
+/** 漂移一键补充定义：状态栏读取了未定义的路径 → 按路径补进变量组（默认 string），随后重新注入。
+ * 补充后 lint 问题增长（如补进「叶子.属性」顶替既有叶子）则阻断写回与注入 */
 function supplementDrift() {
   const paths = drift.value.onlyInHtml;
   if (!paths.length) return;
@@ -124,6 +125,11 @@ function supplementDrift() {
     return newMvuGroup(group, [newMvuField({ name: field, type: 'string' })]);
   });
   const { groups: merged, addedPaths } = mergeMvuVarGroups(groups.value, incoming);
+  const addedIssues = mvuCheckIssues(merged, buildZodCode(merged, { trackPresentChars: trackPresent.value })).length - issues.value.length;
+  if (addedIssues > 0) {
+    message.error(`补充的 ${addedPaths.length} 条路径与既有变量冲突（新增 ${addedIssues} 个 lint 问题，多为叶子被同前缀路径顶替），已阻断；请在「设计」步调整后手动注入`);
+    return;
+  }
   groups.value = merged;
   apply();
   message.success(`已补充 ${addedPaths.length} 条未定义路径（默认文本类型，可在「设计」步调整后重新注入）`);
